@@ -1,0 +1,10 @@
+nimcache/
+*.dSYM/
+bin/
+
+tests/**
+!tests/**/
+!tests/**/*.*
+
+# Scaffold tests (S): never committed.
+tests/scaffold/
