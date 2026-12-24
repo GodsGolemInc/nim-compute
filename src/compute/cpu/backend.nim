@@ -415,6 +415,67 @@ proc rowMajorOrTransposed(v: View): bool =
   let r = v.dims.len
   v.strides[r - 1] == 1 or v.dims[r - 1] == 1 or v.strides[r - 2] == 1 or v.dims[r - 2] == 1
 
+proc cpuSnake(dev: Device, x, a, inv, y, bias: Buffer, channels: int, p: SnakeParams
+              ): Result[void, ComputeError] =
+  template data(buf: Buffer): untyped = cast[ptr UncheckedArray[float32]](buf.host)
+  for ch in 0..<channels:
+    let b = if p.useBias != 0: data(bias)[p.bo+ch] else: 0'f32
+    for t in 0..<p.t:
+      let idx = ch*p.t+t
+      let z = data(x)[p.xo+idx]+b
+      let s = sin(z*data(a)[p.ao+ch])
+      data(y)[p.yo+idx] = z + s*s*data(inv)[p.io+ch]
+  ok()
+
+proc cpuConv1d(dev: Device, x, w, y, bias, residual: Buffer, p: Conv1dParams
+               ): Result[void, ComputeError] =
+  template data(buf: Buffer): untyped = cast[ptr UncheckedArray[float32]](buf.host)
+  let halves = cast[ptr UncheckedArray[HalfBits]](w.host)
+  for o in 0..<p.oc:
+    for j in 0..<p.n:
+      var sum = 0'f32
+      for i in 0..<p.ic:
+        for tap in 0..<p.k:
+          var at: int32
+          if p.stride == 0:
+            at = j - p.left + tap*p.dilation
+          else:
+            if j < tap or (j-tap) mod p.stride != 0: continue
+            at = (j-tap) div p.stride
+          if at >= 0 and at < p.t:
+            let wi = p.wo + (o*p.ic+i)*p.k+tap
+            let a = if (p.flags and 1) != 0: halfToFloat32(halves[wi]) else: data(w)[wi]
+            sum += data(x)[p.xo + i*p.t + at]*a
+      let idx = o*p.n+j
+      if (p.flags and 2) != 0: sum += data(bias)[p.bo+o]
+      if (p.flags and 4) != 0: sum += data(residual)[p.ro+idx]
+      data(y)[p.yo+idx] = sum
+  ok()
+
+proc cpuGemvQ4K(dev: Device, weights, x, y: Buffer, rows, blocks: int, silu: bool
+                ): Result[void, ComputeError] =
+  let w = cast[ptr UncheckedArray[byte]](weights.host)
+  let input = cast[ptr UncheckedArray[float32]](x.host)
+  let output = cast[ptr UncheckedArray[float32]](y.host)
+  template factor(i: int): float32 =
+    halfToFloat32(HalfBits(uint16(w[i]) or (uint16(w[i+1]) shl 8)))
+  for row in 0..<rows:
+    var sum = 0'f32
+    for b in 0..<blocks:
+      let base = (row*blocks+b)*144
+      let d = factor(base)
+      let dm = factor(base+2)
+      for g in 0..<8:
+        let i = base+4+(g mod 4)
+        let sc = if g < 4: w[i] and 63 else: (w[i+8] and 15) or ((w[i] shr 6) shl 4)
+        let mn = if g < 4: w[i+4] and 63 else: (w[i+8] shr 4) or ((w[i+4] shr 6) shl 4)
+        for j in 0..<32:
+          let q = (w[base+16+32*(g div 2)+j] shr (4*(g mod 2))) and 15
+          let weight = d*float32(sc)*float32(q)-dm*float32(mn)
+          sum += weight * input[b*256+32*g+j]
+    output[row] = if silu: sum / (1'f32 + exp(-sum)) else: sum
+  ok()
+
 proc cpuGemm(dev: Device, a, b, c: View, transA, transB, accumulate: bool
             ): Result[void, ComputeError] {.nimcall, raises: [], gcsafe.} =
   ## `ops` has checked the dims; inputs of another dtype than `c` (float16,
@@ -496,7 +557,7 @@ proc newCpuDevice*(): Device {.raises: [].} =
     backend: Backend(
       alloc: cpuAlloc, free: cpuFree, hostPointer: cpuHostPointer,
       copyIn: cpuCopyIn, copyOut: cpuCopyOut, sync: cpuSync, trim: cpuTrim,
-      copyView: cpuCopyView, fill: cpuFill, gemm: cpuGemm,
+      copyView: cpuCopyView, fill: cpuFill, gemm: cpuGemm, gemvQ4K: cpuGemvQ4K, conv1d: cpuConv1d, snakeBeta: cpuSnake,
       unary: cpuUnary, unaryBackward: cpuUnaryBackward, binary: cpuBinary, reduce: cpuReduce,
       softmax: cpuSoftmax, rmsNorm: cpuRmsNorm, rmsNormBackward: cpuRmsNormBackward,
       rope: cpuRope, causalMask: cpuCausalMask,

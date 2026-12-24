@@ -1507,8 +1507,10 @@ suite "COMPUTE-19: float32 products are not narrowed, and are within CT-9 on eve
 
   # SPEC: COMPUTE-19
   test "Given random float32 and bfloat16 matrices When gemm runs Then each element is within k u sum|a||b| + tau of the float64 product rounded to float32":
-    let (m, n, k) = (33, 17, 65)
-    for dev in devices():
+    # The later shapes span several 64 x 64 tiles of the tiled kernels in both dims, the last
+    # ones partial, with more tiles down the rows in one and across the columns in the other.
+    for (m, n, k) in [(33, 17, 65), (130, 75, 65), (75, 130, 65)]:
+     for dev in devices():
       for (adt, bdt) in [(dtFloat32, dtFloat32), (dtFloat32, dtBFloat16), (dtBFloat16, dtBFloat16)]:
         let a = upload(dev, adt, [m, k], randoms(m * k, 191).mapIt(it * 4.0))
         let b = upload(dev, bdt, [k, n], randoms(k * n, 192))
@@ -1517,7 +1519,7 @@ suite "COMPUTE-19: float32 products are not narrowed, and are within CT-9 on eve
         let (sa, sb) = (download(a), download(b))
         let want = oracleGemm(sa, sb, m, n, k, false, false).mapIt(f32(it))
         let mags = oracleGemm(sa.mapIt(abs(it)), sb.mapIt(abs(it)), m, n, k, false, false)
-        checkpoint $dev.caps.name & " " & $adt & " x " & $bdt
+        checkpoint $dev.caps.name & " " & $adt & " x " & $bdt & " " & $(m, n, k)
         check allWithin(download(c), want, mags.mapIt(float64(k) * u32 * it + tau))
 
 suite "COMPUTE-20: NaN and infinities are kept as the reference keeps them on every device":

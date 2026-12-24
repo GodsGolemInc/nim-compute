@@ -22,7 +22,7 @@ import llm_quantize/codec/fp16
 import kernel_gen
 import ./device, ./delta_rule, ./unary_math, ./gpu_kernels
 
-export elementwiseKernelsMetal, elementwiseKernelsCuda
+export elementwiseKernelsMetal, elementwiseKernelsCuda, elementwiseKernelsGlsl
 
 # A view as the kernels read it is nim-kernel-gen's `Layout`: element offset, dims and
 # strides in int32, at most `maxRank` dims (the hand-written kernels' `Desc` has its bytes).
@@ -72,6 +72,25 @@ proc run[L](dev: Device, kernel: string, buffers: openArray[Buffer], args: openA
   mixin dispatch
   if threads == 0: return ok()
   L.dispatch(dev, kernel, buffers, args, [threads, 1, 1], 0)
+
+proc gpuSnake*[L](dev: Device, x, a, inv, y, bias: Buffer, channels: int, p: SnakeParams
+                  ): Result[void, ComputeError] =
+  mixin dispatch
+  L.dispatch(dev, "k_snake_beta", [x, a, inv, y, bias], [arg(p)],
+             [(int(p.t)+127) div 128, channels, 1], 128)
+
+proc gpuConv1d*[L](dev: Device, x, w, y, bias, residual: Buffer, p: Conv1dParams
+                   ): Result[void, ComputeError] =
+  mixin dispatch
+  L.dispatch(dev, "k_dense_conv1d", [x, w, y, bias, residual], [arg(p)],
+             [(int(p.n)+31) div 32, (int(p.oc)+7) div 8, 1], 64)
+
+proc gpuGemvQ4K*[L](dev: Device, weights, x, y: Buffer, rows, blocks: int, silu: bool
+                    ): Result[void, ComputeError] =
+  mixin dispatch
+  let n = int32(blocks)
+  let activation = int32(silu)
+  L.dispatch(dev, "k_gemv_q4k", [weights, x, y], [arg(n), arg(activation)], [rows, 1, 1], 32)
 
 # --- copy and fill --------------------------------------------------------
 

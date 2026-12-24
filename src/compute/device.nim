@@ -231,6 +231,25 @@ type
     ## in order, already checked by `ops.launchKernel`; the device binds `threads` as
     ## `kg_count` and each argument at its param's slot (`kernel_launch.bindKernelArgs`).
 
+  SnakeParams* {.bycopy.} = object
+    t*, xo*, ao*, io*, yo*, bo*, useBias*: int32
+
+  Conv1dParams* {.bycopy.} = object
+    ## Shared 32-bit kernel ABI. stride > 0 denotes transposed convolution.
+    t*, n*, ic*, oc*, k*, dilation*, left*, stride*, flags*: int32
+    xo*, wo*, yo*, bo*, ro*: int32
+
+  GemvQ4KProc* = proc (dev: Device, weights, x, y: Buffer, rows, blocks: int, silu: bool
+                      ): Result[void, ComputeError] {.nimcall, raises: [], gcsafe.}
+    ## Every field of `Backend` has a named procedure type: users read the parameters from the
+    ## type's declaration (a backend that forwards the calls to another machine, for one).
+
+  Conv1dProc* = proc (dev: Device, x, w, y, bias, residual: Buffer, p: Conv1dParams
+                     ): Result[void, ComputeError] {.nimcall, raises: [], gcsafe.}
+
+  SnakeBetaProc* = proc (dev: Device, x, alpha, invBeta, y, bias: Buffer, channels: int, p: SnakeParams
+                        ): Result[void, ComputeError] {.nimcall, raises: [], gcsafe.}
+
   Backend* = object
     ## What a device can do. A nil operation is an operation the device does
     ## not have; `ops` answers `cekUnsupported` for it and never computes it
@@ -269,7 +288,11 @@ type
     emaScan*: EmaScanProc
     emaScanBackward*: EmaScanBackwardProc
     adamW*: AdamWProc
-    kernel*: KernelProc   ## last: a user that numbers the entries by their order keeps its numbers
+    kernel*: KernelProc
+    # Append entries so users that number the table keep their existing IDs.
+    gemvQ4K*: GemvQ4KProc
+    conv1d*: Conv1dProc
+    snakeBeta*: SnakeBetaProc
 
 var liveBufferCount: Atomic[int]
 

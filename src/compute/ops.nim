@@ -341,6 +341,24 @@ proc softmax*(x: View, axis: int, y: View): Result[void, ComputeError] {.raises:
   need(dev, softmax, "softmax")
   dev.backend.softmax(dev, x, axis, y)
 
+proc gemvQ4K*(weights, x, y: Buffer, rows, cols: int, silu = false
+             ): Result[void, ComputeError] {.raises: [].} =
+  ## Contiguous row-major GGML Q4_K (144 bytes per 256 weights) times
+  ## one float32 vector. Optionally apply SiLU before storing the float32
+  ## result. The caller owns all buffers. No implicit device transfers.
+  if weights.isNil or x.isNil or y.isNil or weights.device.isNil or
+      weights.device != x.device or weights.device != y.device:
+    return err(computeErr(cekDevice, "gemvQ4K requires buffers on one device"))
+  let dev = weights.device
+  let blocks = cols div 256
+  if rows <= 0 or cols <= 0 or cols mod 256 != 0 or
+      cols > high(int32) div 4 or rows > high(int32) div 144 div blocks or
+      weights.byteLen != rows * blocks * 144 or x.byteLen != cols * 4 or
+      y.byteLen != rows * 4 or y == x or y == weights:
+    return err(computeErr(cekShape, "invalid Q4_K projection layout"))
+  need(dev, gemvQ4K, "gemvQ4K")
+  dev.backend.gemvQ4K(dev, weights, x, y, rows, blocks, silu)
+
 proc gemm*(a, b, c: View, transA = false, transB = false, accumulate = false
           ): Result[void, ComputeError] {.raises: [].} =
   ## c (+)= op(a) @ op(b) over the last two dims; a leading batch dim (rank 3)
@@ -388,6 +406,91 @@ proc fusedOperands(what: string, views: openArray[View]): Result[Device, Compute
   let dev = ? sameDevice(what, views)
   ? mathDtype(dev, what, views[0].dtype)
   ok(dev)
+
+proc snakeBeta*(x, alpha, invBeta, y: View, bias = none(View)): Result[void, ComputeError] {.raises: [].} =
+  ## FP32 [channels, time]. Per-channel coefficients are already transformed.
+  ## z = x + bias; y = z + sin(alpha*z)^2 * invBeta.
+  var views = @[x, alpha, invBeta, y]
+  if bias.isSome: views.add bias.get
+  for i, v in views:
+    if v.buffer.isNil or v.device.isNil:
+      return err(computeErr(cekDevice, "snakeBeta: missing buffer"))
+    if v.dtype != dtFloat32:
+      return err(computeErr(cekDtype, "snakeBeta: expected float32"))
+    if v.offset < 0 or v.offset mod 4 != 0 or v.buffer.byteLen > high(int32) or
+        v.offset > v.buffer.byteLen or (i != 3 and v.buffer == y.buffer):
+      return err(computeErr(cekShape, "snakeBeta: invalid extent, alignment or output alias"))
+  if x.dims.len != 2 or x.dims[0] < 1 or x.dims[1] < 1 or
+      x.dims[0] > (high(int32) div 4) div x.dims[1] or y.dims != x.dims or
+      alpha.dims != @[x.dims[0]] or invBeta.dims != alpha.dims or
+      (bias.isSome and bias.get.dims != alpha.dims):
+    return err(computeErr(cekShape, "snakeBeta: incompatible dimensions"))
+  let dev = ? fusedOperands("snakeBeta", views)
+  need(dev, snakeBeta, "snakeBeta")
+  let b = bias.get(alpha)
+  template off(v: View): int32 = int32(v.offset div 4)
+  let p = SnakeParams(t: int32(x.dims[1]), xo: off(x), ao: off(alpha), io: off(invBeta),
+                      yo: off(y), bo: off(b), useBias: int32(bias.isSome))
+  dev.backend.snakeBeta(dev, x.buffer, alpha.buffer, invBeta.buffer, y.buffer, b.buffer, x.dims[0], p)
+
+proc denseConv(x, w, y: View, dilation, left, stride: int, bias, residual: Option[View]
+               ): Result[void, ComputeError] {.raises: [].} =
+  var views = @[x, w, y]
+  if bias.isSome: views.add bias.get
+  if residual.isSome: views.add residual.get
+  for i, v in views:
+    if v.dtype != dtFloat32 and not (i == 1 and v.dtype == dtFloat16):
+      return err(computeErr(cekDtype, "conv1d: need FP32 with FP32 or FP16 weights"))
+    if v.buffer.isNil or v.device.isNil:
+      return err(computeErr(cekDevice, "conv1d: missing buffer or device"))
+    if v.offset < 0 or v.offset mod dtypeSize(v.dtype) != 0 or
+        v.buffer.byteLen > high(int32) or v.offset > v.buffer.byteLen:
+      return err(computeErr(cekShape, "conv1d: invalid buffer extent or alignment"))
+    var count = 1
+    for dim in v.dims:
+      if dim <= 0 or dim > high(int32) div count:
+        return err(computeErr(cekShape, "conv1d: invalid dimension"))
+      count *= dim
+    if v.strides.len != v.dims.len or not v.isContiguous or
+        count > (v.buffer.byteLen - v.offset) div dtypeSize(v.dtype) or
+        (i != 2 and v.buffer == y.buffer):
+      return err(computeErr(cekShape, "conv1d: need contiguous inputs and separate output"))
+  let dev = ? sameDevice("conv1d", views)
+  if x.dims.len != 2 or w.dims.len != 3 or y.dims.len != 2 or
+      w.dims[1] != x.dims[0] or w.dims[0] != y.dims[0] or
+      (bias.isSome and bias.get.dims != @[w.dims[0]]) or
+      (residual.isSome and residual.get.dims != y.dims):
+    return err(computeErr(cekShape, "conv1d: incompatible channels or rank"))
+  let t = x.dims[1]
+  let k = w.dims[2]
+  if dilation < 1 or dilation > high(int32) div k or left < 0 or
+      left > (k-1)*dilation or stride < 0 or stride > (high(int32)-k) div t:
+    return err(computeErr(cekShape, "conv1d: invalid dilation, padding or stride"))
+  let n = if stride == 0: t - ((k-1)*dilation-left) else: (t-1)*stride+k
+  if n != y.dims[1]:
+    return err(computeErr(cekShape, "conv1d: incorrect output length"))
+  template off(v: View): int32 = int32(v.offset div dtypeSize(v.dtype))
+  let b = bias.get(x)
+  let r = residual.get(x)
+  let flags = ord(w.dtype == dtFloat16) + 2*ord(bias.isSome) + 4*ord(residual.isSome)
+  let p = Conv1dParams(t: int32(t), n: int32(n), ic: int32(x.dims[0]), oc: int32(y.dims[0]),
+      k: int32(k), dilation: int32(dilation), left: int32(left), stride: int32(stride),
+      flags: int32(flags), xo: off(x), wo: off(w), yo: off(y), bo: off(b), ro: off(r))
+  need(dev, conv1d, "conv1d")
+  dev.backend.conv1d(dev, x.buffer, w.buffer, y.buffer, b.buffer, r.buffer, p)
+
+proc conv1d*(x, w, y: View, dilation = 1, leftPad = 0,
+             bias = none(View), residual = none(View)): Result[void, ComputeError] {.raises: [].} =
+  ## Dense cross-correlation [IC,T] * [OC,IC,K] -> [OC,T+leftPad-(K-1)*dilation].
+  ## For causal zero padding use (K-1)*dilation. For a streaming chunk, prefix
+  ## that many history samples to each channel and leave leftPad at zero.
+  denseConv(x, w, y, dilation, leftPad, 0, bias, residual)
+
+proc transposedConv1d*(x, w, y: View, stride: int, bias = none(View),
+                       residual = none(View)): Result[void, ComputeError] {.raises: [].} =
+  ## Full overlap-add [IC,T] * [OC,IC,K] -> [OC,(T-1)*stride+K].
+  if stride <= 0: return err(computeErr(cekShape, "transposedConv1d: need positive stride"))
+  denseConv(x, w, y, 1, 0, stride, bias, residual)
 
 proc rmsNorm*(x, y: View, eps: float64, weight = none(View)): Result[void, ComputeError] {.raises: [].} =
   ## y = x / sqrt(mean(x^2) + eps) along the last axis, times `weight` (a
